@@ -340,7 +340,7 @@ class UnifiedMCPServer {
         sendResponse({
           jsonrpc: "2.0",
           id: req.id,
-          error: { code: -32603, message: err.message },
+          error: { code: err.code ?? -32603, message: err.message },
         });
       }
     });
@@ -404,7 +404,7 @@ class UnifiedMCPServer {
         const response = {
           jsonrpc: "2.0",
           id: jsonReq.id,
-          error: { code: -32603, message: err.message },
+          error: { code: err.code ?? -32603, message: err.message },
         };
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(response));
@@ -454,7 +454,13 @@ class UnifiedMCPServer {
     // ping
     if (method === "ping") return {};
 
-    return { error: "unknown method" };
+    // 通知（id なし）には応答しない
+    if (req.id === undefined) return undefined;
+
+    // 未知のメソッドは JSON-RPC 標準のエラーで返す（新プロトコルの server/discover 等）
+    const err = new Error(`Method not found: ${method}`);
+    err.code = -32601;
+    throw err;
   }
 
   async _callTool(name, args) {
