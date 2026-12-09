@@ -15,7 +15,7 @@
  *   NPX_PATH             - npx のフルパス（macOS nodebrew 等）
  *   CIPHER_AGENT_CONFIG  - cipher --agent 設定ファイルパス（指定時は直接起動、未指定時は npm run mcp）
  *   ADD_ACK_TIMEOUT_MS   - add_memories の受付応答を返すまでの待ち時間（既定 9000、0 で無効＝完了まで待つ）
- *   CIPHER_ADD_TIMEOUT_MS - Cipher 保存 1 件あたりのタイムアウト（既定 120000）
+ *   CIPHER_ADD_TIMEOUT_MS - Cipher 保存 1 件あたりのタイムアウト（既定 120000、0 で無効＝無制限）
  *
  * claude_desktop_config.json 設定例:
  *
@@ -91,6 +91,9 @@ const config = {
 requireEnv("MCP_SERVER_MODE");
 requireEnv("USE_ASK_CIPHER");
 
+// setTimeout が扱える最大値（これを超えると Node は 1ms として扱う）
+const MAX_TIMEOUT_MS = 2147483647;
+
 function intEnv(name, def) {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return def;
@@ -100,6 +103,12 @@ function intEnv(name, def) {
       `[unified-mcp] ${name}=${raw} は不正な値のため既定値 ${def} を使います`,
     );
     return def;
+  }
+  if (n > MAX_TIMEOUT_MS) {
+    stderr(
+      `[unified-mcp] ${name}=${raw} は上限を超えるため ${MAX_TIMEOUT_MS} に丸めます`,
+    );
+    return MAX_TIMEOUT_MS;
   }
   return n;
 }
@@ -205,33 +214,82 @@ function validateModernHeaders(headers, req, era) {
 
 // ── 直列キュー（Cipher 保存用）───────────────────────────────────────────────
 class SerialQueue {
-  constructor(name) {
+  constructor(name, { onSettled } = {}) {
     this.name = name;
     this.tail = Promise.resolve();
-    this.size = 0; // 実行中 + 待機中
+    this.size = 0; // 実行中（猶予中を含む）+ 待機中
+    this.onSettled = onSettled;
   }
 
-  /** fn を前の要素の完了後に実行する。timeoutMs を超えたら reject して次に進む */
+  /**
+   * fn(ctx) を前の要素の完了後に実行する。
+   * 戻り値の Promise は、fn の結果か、timeoutMs を超えた時点の reject で決まる（呼び出し側にはすぐ返る）。
+   * タイムアウト後も、キューは fn の処理が実際に終わるまで次へ進まない（上限はもう一度 timeoutMs）。
+   * 上限を超えたら ctx.abandon()（fn が設定していれば）を呼んでから次に進む。
+   * timeoutMs が 0 ならタイムアウトなし（fn が終わるまで待つ）。
+   */
   enqueue(fn, timeoutMs) {
     this.size++;
+    let settledForQueue;
     const run = () => {
+      const ctx = { abandon: null };
+      const inner = Promise.resolve().then(() => fn(ctx));
+      // inner の reject はここで観測済みにする（unhandled rejection 防止）
+      const innerSettled = inner.then(
+        () => "settled",
+        () => "settled",
+      );
+      if (!timeoutMs) {
+        settledForQueue = innerSettled;
+        return inner;
+      }
       let timer;
+      let timedOut = false;
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => {
-          stderr(`[${this.name}] queue item timed out after ${timeoutMs}ms`);
+          timedOut = true;
+          stderr(
+            `[${this.name}] queue item timed out after ${timeoutMs}ms; waiting up to ${timeoutMs}ms for the late reply before the next item`,
+          );
           reject(new Error(`タイムアウト（${timeoutMs}ms）`));
         }, timeoutMs);
       });
-      return Promise.race([Promise.resolve().then(fn), timeout]).finally(() =>
-        clearTimeout(timer),
-      );
+      // キューを進めてよい時点: 期限内に終わった / 猶予中に遅れて終わった / 猶予も切れた
+      settledForQueue = Promise.race([
+        innerSettled,
+        timeout.catch(() => {
+          let grace;
+          const graceOver = new Promise((resolve) => {
+            grace = setTimeout(() => resolve("abandoned"), timeoutMs);
+          });
+          return Promise.race([innerSettled, graceOver]).then((r) => {
+            clearTimeout(grace);
+            if (r === "abandoned") {
+              stderr(
+                `[${this.name}] no late reply within ${timeoutMs}ms; abandoning the item and moving on (the backend may still be busy)`,
+              );
+              ctx.abandon?.();
+            } else {
+              stderr(`[${this.name}] late reply received; moving on`);
+            }
+          });
+        }),
+      ]).then(() => {
+        clearTimeout(timer);
+        return timedOut;
+      });
+      return Promise.race([inner, timeout]);
     };
     const p = this.tail.then(run);
-    const done = () => {
-      this.size--;
-    };
     // tail は常に resolve させる（前の失敗で後続を止めない）
-    this.tail = p.then(done, done);
+    this.tail = p
+      .catch(() => {})
+      .then(() => settledForQueue)
+      .catch(() => {})
+      .then(() => {
+        this.size--;
+        this.onSettled?.();
+      });
     return p;
   }
 }
@@ -305,11 +363,25 @@ class StdioMCPClient {
   }
 
   call(method, params = {}) {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
+    return this.callWithId(method, params).promise;
+  }
+
+  /** id も返す版（あとで abandon(id) できるように） */
+  callWithId(method, params = {}) {
+    const id = this.nextId++;
+    const promise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this._send({ jsonrpc: "2.0", id, method, params });
     });
+    return { id, promise };
+  }
+
+  /** 応答を待つのをやめる（pending から削除して reject）。遅れて届いた応答は無視される */
+  abandon(id, reason = "abandoned") {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    entry.reject(new Error(reason));
   }
 
   waitReady() {
@@ -399,8 +471,9 @@ class CipherClient extends StdioMCPClient {
     this._initialize();
   }
 
-  async addMemory(text) {
-    return this.call("tools/call", {
+  /** { id, promise } を返す（キューのタイムアウト時に abandon するため） */
+  addMemory(text) {
+    return this.callWithId("tools/call", {
       name: "ask_cipher",
       arguments: { message: `以下の内容を記憶してください：\n${text}` },
     });
@@ -449,6 +522,16 @@ function sendResponse(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+const INVALID_REQUEST = {
+  jsonrpc: "2.0",
+  id: null,
+  error: { code: -32600, message: "Invalid Request" },
+};
+
 function toRpcError(err) {
   const error = { code: err.code ?? -32603, message: err.message };
   if (err.data !== undefined) error.data = err.data;
@@ -461,7 +544,12 @@ class UnifiedMCPServer {
     this.om = new OpenMemoryClient();
     this.cipher = new CipherClient();
     // Cipher は全クライアントで 1 セッションを共有するため保存は 1 件ずつ
-    this.cipherAddQueue = new SerialQueue("cipher-add-queue");
+    this.cipherAddQueue = new SerialQueue("cipher-add-queue", {
+      onSettled: () =>
+        stderr(
+          `[cipher-add-queue] item settled: queue=${this.cipherAddQueue.size} cipher_pending=${this.cipher.pending.size}`,
+        ),
+    });
   }
 
   startStdio() {
@@ -486,13 +574,24 @@ class UnifiedMCPServer {
       } catch {
         return;
       }
+      if (!isPlainObject(req)) {
+        sendResponse(INVALID_REQUEST);
+        return;
+      }
 
       try {
         const result = await this._handle(req);
-        if (result !== undefined) {
+        // 通知（id なし）には応答しない（JSON-RPC）
+        if (result !== undefined && req.id !== undefined) {
           sendResponse({ jsonrpc: "2.0", id: req.id, result });
         }
       } catch (err) {
+        if (req.id === undefined) {
+          stderr(
+            `[unified-mcp] error on notification ${req.method}: ${err.message}`,
+          );
+          return;
+        }
         sendResponse({ jsonrpc: "2.0", id: req.id, error: toRpcError(err) });
       }
     });
@@ -553,6 +652,11 @@ class UnifiedMCPServer {
         );
         return;
       }
+      if (!isPlainObject(jsonReq)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(INVALID_REQUEST));
+        return;
+      }
 
       // notifications/initialized は応答不要だが HTTP では 202 を返す（本文なし）
       // Mcp-Session-Id ヘッダーは無視する（発行も返却もしない）
@@ -574,7 +678,7 @@ class UnifiedMCPServer {
       } catch (err) {
         const response = {
           jsonrpc: "2.0",
-          id: jsonReq.id ?? null,
+          id: jsonReq?.id ?? null,
           error: toRpcError(err),
         };
         res.writeHead(err.httpStatus ?? 200, {
@@ -609,10 +713,16 @@ class UnifiedMCPServer {
     // initialize（legacy）: 対応版ならその版、なければ最新の legacy 版
     if (method === "initialize") {
       const requested = params?.protocolVersion;
+      const chosen = LEGACY_VERSIONS.includes(requested)
+        ? requested
+        : LEGACY_VERSIONS[0];
+      if (chosen !== requested) {
+        stderr(
+          `[unified-mcp] initialize: requested protocolVersion '${requested}' is not supported; responding with '${chosen}'`,
+        );
+      }
       return {
-        protocolVersion: LEGACY_VERSIONS.includes(requested)
-          ? requested
-          : LEGACY_VERSIONS[0],
+        protocolVersion: chosen,
         capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
       };
@@ -670,6 +780,21 @@ class UnifiedMCPServer {
     const state = { om: null, cipher: null };
     const track = (key, label) => [
       (value) => {
+        // MCP のツール失敗は JSON-RPC 成功 + isError: true で返る
+        if (value?.isError) {
+          const detail = (value.content ?? [])
+            .map((c) => c?.text)
+            .filter(Boolean)
+            .join(" ");
+          const reason = new Error(
+            `ツールがエラーを返しました${detail ? `: ${detail}` : ""}`,
+          );
+          state[key] = { status: "rejected", reason };
+          stderr(
+            `[TIMER] ${label} add failed (isError): ${elapsed()} ${detail}`,
+          );
+          return;
+        }
         state[key] = { status: "fulfilled", value };
         stderr(`[TIMER] ${label} add done: ${elapsed()}`);
       },
@@ -686,9 +811,11 @@ class UnifiedMCPServer {
       `[TIMER] Cipher add enqueued: ${elapsed()} (queue size before: ${this.cipherAddQueue.size})`,
     );
     const cipherDone = this.cipherAddQueue
-      .enqueue(() => {
+      .enqueue((ctx) => {
         stderr(`[TIMER] Cipher add start: ${elapsed()}`);
-        return this.cipher.addMemory(text);
+        const { id, promise } = this.cipher.addMemory(text);
+        ctx.abandon = () => this.cipher.abandon(id, "応答待ちを打ち切りました");
+        return promise;
       }, CIPHER_ADD_TIMEOUT_MS)
       .then(...track("cipher", "Cipher"));
 
@@ -734,7 +861,7 @@ class UnifiedMCPServer {
       line(
         "Cipher",
         state.cipher,
-        `（Cipher 順番待ち ${this.cipherAddQueue.size} 件）`,
+        `（Cipher キュー: この保存を含めて ${this.cipherAddQueue.size} 件）`,
       ),
       `\n--- 保存テキスト ---\n${text}`,
     ];

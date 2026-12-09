@@ -7,6 +7,7 @@
  *   MOCK_OM_ADD_MS          - OpenMemory add の遅延（既定 1000）
  *   MOCK_CIPHER_ADD_MIN_MS  - Cipher add の遅延の下限（既定 4000）
  *   MOCK_CIPHER_ADD_MAX_MS  - Cipher add の遅延の上限（既定 12000）
+ *   MOCK_CIPHER_ADD_ISERROR - 1 なら Cipher add が isError: true の結果を返す（ツール失敗の再現）
  *
  * add の開始・終了を stderr に出す。Cipher で add が重なると OVERLAP を出す。
  */
@@ -67,10 +68,13 @@ module.exports = function runMock(role) {
         setTimeout(() => {
           active--;
           log(`ADD END   #${n} active=${active}`);
+          const fail = role === "cipher" && env.MOCK_CIPHER_ADD_ISERROR === "1";
           send({
             jsonrpc: "2.0",
             id: msg.id,
-            result: text(`mock saved #${n}`),
+            result: fail
+              ? { ...text(`mock tool error #${n}`), isError: true }
+              : text(`mock saved #${n}`),
           });
         }, ms);
         return;

@@ -22,7 +22,7 @@ OpenMemory と Cipher を束ねるラッパー MCP サーバー（Node.js）。
 ## Environment Variables
 
 必須: `OPENMEMORY_URL`, `CIPHER_CMD`, `CIPHER_CWD`, `MCP_SERVER_MODE`, `USE_ASK_CIPHER`
-任意: `NPX_PATH`, `CIPHER_AGENT_CONFIG`, `ADD_ACK_TIMEOUT_MS`（既定 9000、0 で無効）, `CIPHER_ADD_TIMEOUT_MS`（既定 120000）
+任意: `NPX_PATH`, `CIPHER_AGENT_CONFIG`, `ADD_ACK_TIMEOUT_MS`（既定 9000、0 で無効）, `CIPHER_ADD_TIMEOUT_MS`（既定 120000、0 で無効）
 
 ## Agent Memory
 

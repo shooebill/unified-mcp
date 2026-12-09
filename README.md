@@ -156,7 +156,7 @@ Cipher aggregator モードには `MCP_SERVER_MODE` と `USE_ASK_CIPHER` が必�
 | `NPX_PATH` | npx のフルパス（macOS でPATH が通らない場合） | |
 | `CIPHER_AGENT_CONFIG` | cipher.yml のパス（指定時は直接起動） | |
 | `ADD_ACK_TIMEOUT_MS` | `add_memories` の受付応答を返すまでの待ち時間（ミリ秒、既定 `9000`）。過ぎるとその時点の状態を返し、保存はバックグラウンドで続ける。`0` で無効（完了まで待つ） | |
-| `CIPHER_ADD_TIMEOUT_MS` | Cipher 保存 1 件あたりのタイムアウト（ミリ秒、既定 `120000`）。超えたら失敗扱いにして次の保存に進む | |
+| `CIPHER_ADD_TIMEOUT_MS` | Cipher 保存 1 件あたりのタイムアウト（ミリ秒、既定 `120000`）。超えたら呼び出し側には失敗を返し、Cipher の遅れた応答をもう同じ時間だけ待ってから次の保存に進む。`0` で無効（無制限） | |
 
 上表の「✅」5つ（`OPENMEMORY_URL`, `CIPHER_CMD`, `CIPHER_CWD`, `MCP_SERVER_MODE`, `USE_ASK_CIPHER`）は未設定だと unified-mcp.js が起動時に即エラー終了する。`OPENAI_API_KEY`は unified-mcp.js 自体はチェックしないため未設定でも起動はするが、Cipher の呼び出しが失敗する。
 
@@ -170,7 +170,7 @@ Cipher aggregator モードには `MCP_SERVER_MODE` と `USE_ASK_CIPHER` が必�
 ## 既知の制限事項
 
 - Cipher の保存は 1 件に十数〜数十秒かかる。クライアントのタイムアウト対策として `add_memories` は `ADD_ACK_TIMEOUT_MS`（既定 9 秒）で受付応答を返すため、応答に「⏳ バックグラウンドで保存中」と出た場合は、少し待ってから `search_memory` で保存結果を確認すること
-- Cipher は全クライアントで 1 セッションを共有しているため、保存はキューで 1 件ずつ処理する。保存が続くと後ろの保存は順番待ちになる。また `CIPHER_ADD_TIMEOUT_MS` で打ち切った保存は Cipher 側で処理が続いている可能性があり、その間は次の保存と重なりうる
+- Cipher は全クライアントで 1 セッションを共有しているため、保存はキューで 1 件ずつ処理する。保存が続くと後ろの保存は順番待ちになる。`CIPHER_ADD_TIMEOUT_MS` を超えた保存は、Cipher の遅れた応答を同じ時間だけ待ってから次に進む。それでも応答がなければ打ち切って次に進むため、そのときだけ Cipher 側で保存が重なりうる（ログに `abandoning the item` と出る）
 - stdio モードでは、受付応答のあとクライアントがすぐ終了すると unified-mcp.js も子プロセスごと終了するため、バックグラウンドで保存中・順番待ちの分は失われる
 
 ## テスト
