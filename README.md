@@ -25,7 +25,23 @@ unified-mcp.js --http --port <N>
     └→ Cipher（stdio）
 ```
 
-HTTPモードはCORS対応済みで、クライアントが要求する `protocolVersion` をそのまま返すネゴシエーションを行う。外部公開する場合はTLS終端・認証をリバースプロキシ側で用意すること（unified-mcp.js自体は認証を持たない）。
+HTTPモードはCORS対応済み。外部公開する場合はTLS終端・認証をリバースプロキシ側で用意すること（unified-mcp.js自体は認証を持たない）。
+
+### プロトコルバージョン（dual-era 対応）
+
+v0.6.0 から、MCP 2026-07-28（modern）と 2025-11-25 以前（legacy）の両方に対応する。
+
+| 世代 | 判定 | 対応版 |
+|------|------|--------|
+| modern | `params._meta["io.modelcontextprotocol/protocolVersion"]` がある、または `server/discover` | `2026-07-28` |
+| legacy | `initialize` ハンドシェイクで始まる | `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` |
+
+- legacy の `initialize` は、要求版が対応版にあればその版を、なければ `2025-11-25` を返す
+- modern は `server/discover` に対応する。結果には `resultType: "complete"` と `_meta["io.modelcontextprotocol/serverInfo"]` が付き、`server/discover` と `tools/list` には `ttlMs` / `cacheScope: "private"` が付く
+- modern の要求版が未対応なら HTTP 400 + `-32022`（`data.supported` に対応版一覧）
+- HTTP モードの modern リクエストでは `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name`（`tools/call`）ヘッダーを本文と照合し、欠落・不一致なら HTTP 400 + `-32020`。`_meta` に版がない `server/discover` は照合しない
+- 未知メソッドは modern なら HTTP 404 + `-32601`、legacy なら HTTP 200 + `-32601`（legacy クライアントのフォールバック用）
+- `GET` / `DELETE /mcp` は 405。`Mcp-Session-Id` は無視する（発行しない）
 
 ## セットアップ
 
@@ -139,6 +155,8 @@ Cipher aggregator モードには `MCP_SERVER_MODE` と `USE_ASK_CIPHER` が必�
 | `OPENAI_API_KEY` | Cipher（子プロセス）が使う OpenAI API キー。unified-mcp.js 自体は起動時にチェックしないが、無いと Cipher 側の処理が失敗する | Cipherの動作に必須 |
 | `NPX_PATH` | npx のフルパス（macOS でPATH が通らない場合） | |
 | `CIPHER_AGENT_CONFIG` | cipher.yml のパス（指定時は直接起動） | |
+| `ADD_ACK_TIMEOUT_MS` | `add_memories` の受付応答を返すまでの待ち時間（ミリ秒、既定 `9000`）。過ぎるとその時点の状態を返し、保存はバックグラウンドで続ける。`0` で無効（完了まで待つ） | |
+| `CIPHER_ADD_TIMEOUT_MS` | Cipher 保存 1 件あたりのタイムアウト（ミリ秒、既定 `120000`）。超えたら失敗扱いにして次の保存に進む | |
 
 上表の「✅」5つ（`OPENMEMORY_URL`, `CIPHER_CMD`, `CIPHER_CWD`, `MCP_SERVER_MODE`, `USE_ASK_CIPHER`）は未設定だと unified-mcp.js が起動時に即エラー終了する。`OPENAI_API_KEY`は unified-mcp.js 自体はチェックしないため未設定でも起動はするが、Cipher の呼び出しが失敗する。
 
@@ -146,13 +164,37 @@ Cipher aggregator モードには `MCP_SERVER_MODE` と `USE_ASK_CIPHER` が必�
 
 | ツール名 | 説明 |
 |---------|------|
-| `add_memories` | OpenMemory と Cipher の両方に記憶を保存 |
+| `add_memories` | OpenMemory と Cipher の両方に記憶を保存（Cipher への保存は 1 件ずつ順番に処理） |
 | `search_memory` | OpenMemory と Cipher の両方から検索 |
 
 ## 既知の制限事項
 
-- クライアント側のレスポンスタイムアウトが短い場合（HTTPモードでのStreamable HTTP接続など）、Cipherのadd処理に十数〜数十秒かかることがあり、間に合わずタイムアウトする場合がある
-- クライアントが要求する MCP `protocolVersion` とサーバー応答が一致しないと接続できない。unified-mcp.jsはクライアントの要求値をそのまま返すが、クライアント側の実装によっては別の値を期待している場合がある
+- Cipher の保存は 1 件に十数〜数十秒かかる。クライアントのタイムアウト対策として `add_memories` は `ADD_ACK_TIMEOUT_MS`（既定 9 秒）で受付応答を返すため、応答に「⏳ バックグラウンドで保存中」と出た場合は、少し待ってから `search_memory` で保存結果を確認すること
+- Cipher は全クライアントで 1 セッションを共有しているため、保存はキューで 1 件ずつ処理する。保存が続くと後ろの保存は順番待ちになる。また `CIPHER_ADD_TIMEOUT_MS` で打ち切った保存は Cipher 側で処理が続いている可能性があり、その間は次の保存と重なりうる
+- stdio モードでは、受付応答のあとクライアントがすぐ終了すると unified-mcp.js も子プロセスごと終了するため、バックグラウンドで保存中・順番待ちの分は失われる
+
+## テスト
+
+```bash
+# HTTP モードのスモークテスト（書き込みはせず search_memory だけ呼ぶ）
+# 認証が必要なら UMM_AUTH_HEADER にヘッダー行を丸ごと入れる（値は表示しない）
+scripts/smoke-test.sh http://localhost:3100/mcp
+```
+
+本物の OpenMemory / Cipher なしで試す場合は、`scripts/mock/` のモックを使う。
+
+```bash
+M="$PWD/scripts/mock"
+OPENMEMORY_URL=http://mock.invalid/mcp NPX_PATH="$M/mock-npx" \
+CIPHER_CMD="$M/mock-cipher" CIPHER_CWD="$M" \
+MCP_SERVER_MODE=aggregator USE_ASK_CIPHER=true \
+node unified-mcp.js --http --port 3100
+
+scripts/smoke-test.sh http://localhost:3100/mcp
+scripts/mock/concurrent-add.sh http://localhost:3100/mcp 3   # 同時保存の直列化を確認
+```
+
+モックの遅延は `MOCK_OM_ADD_MS`、`MOCK_CIPHER_ADD_MIN_MS`、`MOCK_CIPHER_ADD_MAX_MS` で変えられる。
 
 ## 前提
 

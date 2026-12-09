@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// NPX_PATH 用のモック（引数は無視して OpenMemory 役の stdio MCP として動く）
+require("./mock-mcp.js")("openmemory");
