@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// CIPHER_CMD 用のモック（引数は無視して Cipher 役の stdio MCP として動く）
+require("./mock-mcp.js")("cipher");

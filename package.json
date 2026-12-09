@@ -1,6 +1,6 @@
 {
   "name": "unified-mcp",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "OpenMemory と Cipher を束ねるラッパー MCP サーバー",
   "main": "unified-mcp.js",
   "scripts": {
